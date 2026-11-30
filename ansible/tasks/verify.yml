@@ -1,0 +1,94 @@
+---
+- name: Verify service user exists
+  ansible.builtin.command: "id {{ app_user }}"
+  register: verify_user
+  changed_when: false
+  tags: ["verify"]
+
+- name: Verify role groups exist
+  ansible.builtin.command: "getent group {{ item }}"
+  loop: "{{ role_groups }}"
+  changed_when: false
+  tags: ["verify"]
+
+- name: Verify linger is enabled for shortener
+  ansible.builtin.command: "loginctl show-user {{ app_user }} -p Linger"
+  register: verify_linger
+  changed_when: false
+  tags: ["verify"]
+
+- name: Assert linger is yes
+  ansible.builtin.assert:
+    that:
+      - "'Linger=yes' in verify_linger.stdout"
+    fail_msg: "Linger is NOT enabled for {{ app_user }}"
+  tags: ["verify"]
+
+- name: Verify sudoers syntax is valid
+  ansible.builtin.command: "/usr/sbin/visudo -c"
+  changed_when: false
+  tags: ["verify"]
+
+- name: Check directory permissions
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ app_base_dir }}"
+    - "{{ app_logs_dir }}"
+    - "{{ app_config_dir }}"
+    - "{{ app_env_file }}"
+  register: dir_stats
+  tags: ["verify"]
+
+- name: Assert directories and env file exist
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+    fail_msg: "Missing required path: {{ item.item }}"
+  loop: "{{ dir_stats.results }}"
+  tags: ["verify"]
+
+- name: Get shortener UID for smoke test
+  ansible.builtin.command: "id -u {{ app_user }}"
+  register: smoke_uid
+  changed_when: false
+  tags: ["smoke"]
+
+- name: Smoke check - verify Podman pods are running
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd {{ app_base_dir }}
+    export XDG_RUNTIME_DIR="/run/user/{{ smoke_uid.stdout }}"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/{{ smoke_uid.stdout }}/bus"
+    runuser -u {{ app_user }} -- /bin/bash -c "cd {{ app_base_dir }} && podman pod ps --format \"{{ '{{' }}.Name{{ '}}' }}:{{ '{{' }}.Status{{ '}}' }}\""
+  args:
+    executable: /bin/bash
+    chdir: "{{ app_base_dir }}"
+  register: pod_status
+  changed_when: false
+  tags: ["smoke"]
+
+- name: Assert at least one pod is Running
+  ansible.builtin.assert:
+    that:
+      - "'Running' in pod_status.stdout"
+    fail_msg: "No running Podman pods found: {{ pod_status.stdout }}"
+  tags: ["smoke"]
+
+- name: Smoke check - HTTP endpoint responds
+  ansible.builtin.shell: |
+    set -euo pipefail
+    curl -s -o /dev/null -w "%{http_code}" --max-time 5 "{{ health_url }}"
+  register: http_status_code
+  retries: 8
+  delay: 2
+  until: http_status_code.stdout.strip() in ['200', '301', '302']
+  changed_when: false
+  tags: ["smoke"]
+
+- name: Assert HTTP endpoint returned expected status
+  ansible.builtin.assert:
+    that:
+      - http_status_code.stdout.strip() in ['200', '301', '302']
+    fail_msg: "Health check failed for {{ health_url }}: got status '{{ http_status_code.stdout | default('') }}'"
+  tags: ["smoke"]

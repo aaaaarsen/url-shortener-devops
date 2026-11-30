@@ -1,0 +1,110 @@
+---
+- name: Create role groups
+  ansible.builtin.group:
+    name: "{{ item }}"
+    state: present
+  loop: "{{ role_groups }}"
+
+- name: Create service user shortener
+  ansible.builtin.user:
+    name: "{{ app_user }}"
+    comment: "URL Shortener service account"
+    shell: /bin/bash
+    create_home: true
+    password_lock: true
+    state: present
+  register: shortener_user_info
+
+- name: Ensure subuid and subgid ranges exist for rootless Podman
+  ansible.builtin.lineinfile:
+    path: "{{ item }}"
+    regexp: "^{{ app_user }}:"
+    line: "{{ app_user }}:100000:65536"
+    create: true
+    mode: "0644"
+  loop:
+    - /etc/subuid
+    - /etc/subgid
+
+- name: Create application base directory
+  ansible.builtin.file:
+    path: "{{ app_base_dir }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: shortener_admins
+    mode: "2771"
+
+- name: Create application data directory (pgdata)
+  ansible.builtin.file:
+    path: "{{ app_data_dir }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: "{{ app_user }}"
+    mode: "0700"
+
+- name: Create application logs directory
+  ansible.builtin.file:
+    path: "{{ app_logs_dir }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: shortener_auditors
+    mode: "2750"
+
+- name: Create application config directory
+  ansible.builtin.file:
+    path: "{{ app_config_dir }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: shortener_deploy
+    mode: "2770"
+
+- name: Create environment file if missing
+  ansible.builtin.copy:
+    dest: "{{ app_env_file }}"
+    owner: root
+    group: "{{ app_user }}"
+    mode: "0640"
+    force: false
+    content: |
+      APP_ENV=production
+      POSTGRES_DB=shortener
+      POSTGRES_USER=shortener
+      POSTGRES_PASSWORD=shortener_pass
+
+- name: Create safe wrapper /usr/local/sbin/shortener-ctl
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/shortener-ctl
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      case "${1:-}" in
+        status)
+          sudo -u shortener XDG_RUNTIME_DIR="/run/user/$(id -u shortener)" podman pod ps
+          ;;
+        logs)
+          sudo -u shortener XDG_RUNTIME_DIR="/run/user/$(id -u shortener)" podman pod logs shortener-pod 2>/dev/null || true
+          ;;
+        restart)
+          sudo -u shortener XDG_RUNTIME_DIR="/run/user/$(id -u shortener)" podman pod restart shortener-pod
+          ;;
+        *)
+          echo "Usage: $0 {status|logs|restart}" >&2
+          exit 1
+          ;;
+      esac
+
+- name: Validate and deploy sudoers rule for shortener roles
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/shortener
+    owner: root
+    group: root
+    mode: "0440"
+    validate: "/usr/sbin/visudo -cf %s"
+    content: |
+      %shortener_admins ALL=(root) NOPASSWD: /usr/local/sbin/shortener-ctl status, /usr/local/sbin/shortener-ctl logs, /usr/local/sbin/shortener-ctl restart
+      %shortener_auditors ALL=(root) NOPASSWD: /usr/local/sbin/shortener-ctl status, /usr/local/sbin/shortener-ctl logs
+      %shortener_deploy ALL=(root) NOPASSWD: /usr/local/sbin/shortener-ctl restart

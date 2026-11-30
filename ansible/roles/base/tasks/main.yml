@@ -1,0 +1,38 @@
+---
+- name: Check which required packages are already installed
+  ansible.builtin.command:
+    cmd: "rpm -q {{ item }}"
+  loop:
+    - podman
+    - podman-compose
+    - git
+    - curl
+    - jq
+    - policycoreutils-python-utils
+    - shadow-utils
+  register: rpm_check
+  failed_when: false
+  changed_when: false
+
+- name: Install missing packages via dnf5
+  ansible.builtin.command:
+    cmd: >
+      dnf5 install -y
+      {% for r in rpm_check.results if r.rc != 0 %}
+      {{ r.item }}
+      {% endfor %}
+  when: rpm_check.results | selectattr('rc', 'ne', 0) | list | length > 0
+
+- name: Ensure systemd-logind is running
+  ansible.builtin.systemd:
+    name: systemd-logind
+    state: started
+    enabled: true
+
+- name: Allow rootless Podman to bind port 80
+  ansible.posix.sysctl:
+    name: net.ipv4.ip_unprivileged_port_start
+    value: "80"
+    sysctl_file: /etc/sysctl.d/99-shortener-rootless-ports.conf
+    reload: true
+    state: present

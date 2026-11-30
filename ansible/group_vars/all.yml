@@ -1,0 +1,17 @@
+---
+app_name: shortener
+app_user: shortener
+app_base_dir: /opt/shortener
+app_config_dir: /opt/shortener/config
+app_logs_dir: /opt/shortener/logs
+app_data_dir: /opt/shortener/pgdata
+app_env_file: /etc/shortener.env
+
+role_groups:
+  - shortener_admins
+  - shortener_auditors
+  - shortener_deploy
+
+# Порт, на котором отвечает приложение
+app_port: 80
+health_url: "http://127.0.0.1:{{ app_port }}/"

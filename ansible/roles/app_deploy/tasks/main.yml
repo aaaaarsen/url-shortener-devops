@@ -1,0 +1,72 @@
+---
+- name: Enable linger for shortener user
+  ansible.builtin.command:
+    cmd: "loginctl enable-linger {{ app_user }}"
+    creates: "/var/lib/systemd/linger/{{ app_user }}"
+
+- name: Get shortener UID
+  ansible.builtin.command:
+    cmd: "id -u {{ app_user }}"
+  register: shortener_uid
+  changed_when: false
+
+- name: Wait for user runtime directory /run/user/<uid>
+  ansible.builtin.wait_for:
+    path: "/run/user/{{ shortener_uid.stdout }}"
+    state: present
+    timeout: 15
+
+- name: Copy pod.yaml to target VM
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../pod.yaml"
+    dest: "{{ app_base_dir }}/pod.yaml"
+    owner: "{{ app_user }}"
+    group: shortener_deploy
+    mode: "0660"
+
+- name: Copy backend and frontend source directories for local build
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../{{ item }}"
+    dest: "{{ app_base_dir }}/"
+    owner: "{{ app_user }}"
+    group: shortener_admins
+    mode: preserve
+  loop:
+    - back
+    - front
+
+- name: Build backend image
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd {{ app_base_dir }}
+    export XDG_RUNTIME_DIR="/run/user/{{ shortener_uid.stdout }}"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/{{ shortener_uid.stdout }}/bus"
+    runuser -u {{ app_user }} -- /bin/bash -c "cd {{ app_base_dir }} && podman build -t localhost/shortener-back:latest {{ app_base_dir }}/back"
+  args:
+    executable: /bin/bash
+  register: back_build
+  changed_when: "'Successfully tagged' in back_build.stdout or back_build.rc == 0"
+
+- name: Build frontend image
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd {{ app_base_dir }}
+    export XDG_RUNTIME_DIR="/run/user/{{ shortener_uid.stdout }}"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/{{ shortener_uid.stdout }}/bus"
+    runuser -u {{ app_user }} -- /bin/bash -c "cd {{ app_base_dir }} && podman build -t localhost/shortener-front:latest {{ app_base_dir }}/front"
+  args:
+    executable: /bin/bash
+  register: front_build
+  changed_when: "'Successfully tagged' in front_build.stdout or front_build.rc == 0"
+
+- name: Play Kubernetes pod.yaml in rootless Podman
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd {{ app_base_dir }}
+    export XDG_RUNTIME_DIR="/run/user/{{ shortener_uid.stdout }}"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/{{ shortener_uid.stdout }}/bus"
+    runuser -u {{ app_user }} -- /bin/bash -c "cd {{ app_base_dir }} && podman pod rm -f shortener-pod >/dev/null 2>&1 || true && podman play kube {{ app_base_dir }}/pod.yaml"
+  args:
+    executable: /bin/bash
+  register: kube_play
+  changed_when: kube_play.rc == 0
